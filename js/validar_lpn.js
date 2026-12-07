@@ -1,19 +1,24 @@
+window.Cargando = window.Cargando || { mostrar() {}, ocultar() {}, texto() {}, envolverGlobal() {} };
+window.Aviso = window.Aviso || { ok() {}, error() {}, info() {} };
 /* ================================================
    FUNCIONES — validar_lpn.html
    Módulo de validación de LPN (baja y reintegro).
 
    NOVEDADES DE ESTA VERSIÓN
-   1) "Ubicación Destino": campo obligatorio. Sin él no se guarda
-      ningún registro (ni por búsqueda ni manual), en baja y reintegro.
-   2) "Agregar referencia manual": permite digitar a mano los campos
+   1) Buscar SOLO muestra la información del dato (no exige ni guarda).
+   2) "Ubicación Destino": se exige únicamente al pulsar "Guardar"
+      (baja y reintegro, búsqueda y referencia manual).
+   3) "Agregar referencia manual": permite digitar a mano los campos
       de la tabla y guardarlos junto con los demás registros.
+   4) Al guardar: se borran los campos (LPN y Ubicación Destino) y aparece
+      un mensaje de confirmación.
+   5) Animación de "Cargando" al leer Excel y al guardar en la base de datos.
    Script clásico (no es módulo).
    ================================================ */
 
 /* ── BLOQUE: FIREBASE / FIRESTORE ──
    Inicializa Firebase (versión "compat") y deja la base de datos
-   disponible en window.__clhDb para el resto del archivo.
-   No se modificó: es la misma conexión de siempre. */
+   disponible en window.__clhDb para el resto del archivo. */
    (function () {
     const firebaseConfig = {
       apiKey: "AIzaSyBKLgOakBA2_2QqWC-APWeTGH2YRsClOXM",
@@ -39,14 +44,12 @@
   const COLECCION_HISTORIAL_LPN = "historialLPN";
   const NOMBRE_OPERACION = { baja: "DAR DE BAJA", reintegro: "REINTEGRO" };
   
-  /* Si es true, la Ubicación Destino se borra después de cada registro guardado
-     (obliga a escribirla de nuevo en cada referencia). Si es false, se conserva
-     para escanear varias referencias seguidas hacia la misma ubicación. */
-  const LIMPIAR_UBICACION_AL_GUARDAR = false;
+  
   
   let datosExcel = []; // Excel principal
   let listaTipos = []; // Excel ASN POR NOTA: [{clave, digitos, tipo}]
   let listoParaLimpiar = false; // true justo después de guardar: el siguiente Enter limpia el campo
+  let itemPendiente = null; // dato mostrado en pantalla, a la espera de que el usuario decida guardarlo
   
   /* ── BLOQUE: UTILIDADES ──
      Funciones pequeñas de apoyo: atajo $ para buscar elementos, lectura
@@ -78,6 +81,7 @@
     $("resultado").textContent = "";
     $("resultado").className = "resultado";
     listoParaLimpiar = false;
+    itemPendiente = null;
   }
   
   /* ── BLOQUE: BASE DE DATOS Y SESIÓN ──
@@ -130,6 +134,7 @@
   $("excelFile").addEventListener("change", async (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    Cargando.mostrar("Leyendo Excel principal...", true);
     try {
       const wb = await leerWorkbook(file);
       datosExcel = filasNormalizadas(wb.Sheets[wb.SheetNames[0]]);
@@ -137,12 +142,15 @@
     } catch (error) {
       console.error(error);
       mostrar("No se pudo leer el archivo Excel.", "resultado no-encontrado");
+    } finally {
+      Cargando.ocultar();
     }
   });
   
   $("excelTipoFile").addEventListener("change", async (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    Cargando.mostrar("Leyendo Excel ASN POR NOTA...", true);
     try {
       listaTipos = extraerListaTipos(await leerWorkbook(file));
       console.log("ASN POR NOTA cargado:", listaTipos.length, "notas");
@@ -152,14 +160,15 @@
     } catch (error) {
       console.error(error);
       mostrar("No se pudo leer el archivo de ASN POR NOTA.", "resultado no-encontrado");
+    } finally {
+      Cargando.ocultar();
     }
   });
   
   /* ── BLOQUE: OPERACIÓN (BAJA / REINTEGRO) ──
      Al cambiar la operación se muestra u oculta el bloque del Excel
      "ASN POR NOTA" (solo reintegro), se limpia el resultado y se actualiza
-     el título del panel de referencia manual. La Ubicación Destino y la
-     referencia manual funcionan igual en ambas operaciones. */
+     el título del panel de referencia manual. */
   function aplicarOperacion() {
     $("bloqueTipos").style.display = operacionActual() === "reintegro" ? "flex" : "none";
     actualizarTituloManual();
@@ -194,14 +203,14 @@
   }
   
   /* ============================================================
-     BLOQUE NUEVO: UBICACIÓN DESTINO (OBLIGATORIA)
-     Es el lugar físico donde se coloca la referencia escaneada. Sirve
-     para controlar que cada referencia quede donde debe estar.
+     BLOQUE: UBICACIÓN DESTINO (OBLIGATORIA AL GUARDAR)
+     Es el lugar físico donde se coloca la referencia escaneada.
      - ubicacionDestino(): valor escrito, sin espacios y en MAYÚSCULAS.
      - validarUbicacion(): si está vacía, marca el campo en rojo, avisa
        y devuelve false para que el registro NO se guarde. Con
-       conservarLista=true el aviso se pone encima de la lista de
-       coincidencias en vez de reemplazarla.
+       conservarLista=true el aviso se pone encima de la información
+       visible en vez de reemplazarla.
+     Buscar NO la exige; solo se exige al guardar.
      ============================================================ */
   const ubicacionDestino = () => normalizar($("ubicacionDestino").value).toUpperCase();
   
@@ -214,7 +223,7 @@
     campo.classList.add("invalido");
     const aviso = "⚠ Debes diligenciar la Ubicación Destino antes de guardar.";
     if (conservarLista) {
-      // Se usa al elegir una coincidencia: se deja la lista visible y el aviso aparece encima
+      // La información queda visible y el aviso aparece encima
       if (!document.querySelector("#resultado .aviso-ubicacion")) {
         $("resultado").insertAdjacentHTML("afterbegin", `<div class="aviso-ubicacion">${aviso}</div>`);
       }
@@ -226,16 +235,20 @@
     return false;
   }
   
-  // Al escribir en el campo se quita la marca roja
+  // Al escribir en el campo se quita la marca roja y el aviso
   $("ubicacionDestino").addEventListener("input", () => {
     $("ubicacionDestino").classList.remove("invalido");
+    const aviso = document.querySelector("#resultado .aviso-ubicacion");
+    if (aviso) aviso.remove();
   });
   
-  // Enter en la ubicación pasa el cursor al campo LPN (útil con lector de código de barras)
+  // Enter en la ubicación: si hay un dato en pantalla lo guarda (útil con lector
+  // de código de barras); si no, pasa el cursor al campo LPN.
   $("ubicacionDestino").addEventListener("keydown", (e) => {
     if (e.key !== "Enter") return;
     e.preventDefault();
-    $("lpnInput").focus();
+    if (itemPendiente) seleccionar(itemPendiente);
+    else $("lpnInput").focus();
   });
   
   /* ── BLOQUE: GUARDAR EN FIRESTORE ──
@@ -283,16 +296,40 @@
       (reg.INGRESO === "MANUAL" ? `<br><strong>INGRESO:</strong> MANUAL` : "");
   }
   
-  /* ── BLOQUE: DESPUÉS DE GUARDAR ──
-     Se ejecuta cuando un registro se guardó bien: opcionalmente borra la
-     Ubicación Destino (según LIMPIAR_UBICACION_AL_GUARDAR). */
-  function despuesDeGuardar() {
-    if (LIMPIAR_UBICACION_AL_GUARDAR) $("ubicacionDestino").value = "";
+  /* ── BLOQUE: VISTA PREVIA (sin guardar) ──
+     Muestra la información del dato encontrado con el botón "Guardar".
+     La Ubicación Destino se exige recién al pulsar ese botón. */
+  function htmlVistaPrevia(item) {
+    const encoded = encodeURIComponent(JSON.stringify(item));
+    return `
+            <strong>OPERACIÓN:</strong> ${escapeHtml(NOMBRE_OPERACION[operacionActual()])}<br>
+            <strong>REFERENCIA:</strong> ${escapeHtml(item.REFERENCIA)}<br>
+            <strong>LPN:</strong> ${escapeHtml(item.LPN)}<br>
+            <strong>CANTIDAD:</strong> ${escapeHtml(item.CANTIDAD)}<br>
+            <strong>NOTA:</strong> ${escapeHtml(item.NOTA)}<br>
+            <strong>TIPO:</strong> ${escapeHtml(resolverTipo(item))}<br><br>
+            <button type="button" onclick="seleccionar('${encoded}')">Guardar</button>
+            <small style="margin-left:8px;">Requiere Ubicación Destino</small>`;
   }
   
-  /* ── BLOQUE: ELEGIR UNO ENTRE VARIAS COINCIDENCIAS ──
-     Se usa cuando la búsqueda devuelve más de una fila: el usuario pulsa
-     "Guardar este" en la que corresponde. Exige Ubicación Destino. */
+  /* ── BLOQUE: DESPUÉS DE GUARDAR ──
+     Se ejecuta cuando un registro se guardó bien: borra los campos
+     (LPN y Ubicación Destino) y muestra el mensaje de confirmación. */
+  function despuesDeGuardar() {
+    // Se borran los campos para el siguiente registro
+    $("lpnInput").value = "";
+    $("ubicacionDestino").value = "";
+    $("ubicacionDestino").classList.remove("invalido");
+    itemPendiente = null;
+    listoParaLimpiar = false; // el campo ya está vacío: el próximo Enter busca
+    Aviso.ok("✓ Registro guardado correctamente");
+    $("lpnInput").focus();
+  }
+  
+  /* ── BLOQUE: GUARDAR UN DATO MOSTRADO ──
+     Se ejecuta al pulsar "Guardar" (vista previa o lista de coincidencias).
+     Aquí SÍ se exige la Ubicación Destino; si falta, la información queda
+     visible con el aviso encima. */
   async function seleccionar(encoded) {
     if (!validarUbicacion(true)) return;
     try {
@@ -301,6 +338,7 @@
       const reg = await guardarEnHistorial(item, "ESCANEO");
       mostrar(htmlItem(reg), "resultado encontrado", true);
       listoParaLimpiar = true;
+      itemPendiente = null;
       despuesDeGuardar();
     } catch (error) {
       console.error(error);
@@ -310,14 +348,14 @@
   window.seleccionar = seleccionar;
   
   /* ── BLOQUE: BUSCAR ──
-     Valida que haya Excel cargado, valor a buscar y Ubicación Destino.
-     Luego filtra las filas por el campo elegido:
+     Solo consulta y muestra. No exige Ubicación Destino ni guarda.
      - sin resultados: avisa.
-     - una coincidencia: la guarda directo.
-     - varias: muestra la lista para elegir cuál guardar. */
+     - una coincidencia: la muestra con botón "Guardar".
+     - varias: lista para elegir cuál guardar. */
   async function buscarLPN() {
     const valorBusqueda = $("lpnInput").value.trim().toUpperCase();
     const campo = $("filtroCampo").value;
+    itemPendiente = null;
   
     if (!datosExcel.length) {
       return mostrar("No hay datos cargados.", "resultado advertencia");
@@ -328,8 +366,6 @@
     if (!valorBusqueda) {
       return mostrar("Ingresa un valor para buscar.", "resultado advertencia");
     }
-    // NUEVO: sin Ubicación Destino no se busca ni se guarda
-    if (!validarUbicacion()) return;
   
     const coincidencias = datosExcel.filter((item) => {
       const v = item[campo];
@@ -341,19 +377,11 @@
       return mostrar("No se encontraron resultados.", "resultado no-encontrado");
     }
   
-    // Una sola coincidencia: se guarda directo
+    // Una sola coincidencia: se muestra y queda pendiente de guardar
     if (coincidencias.length === 1) {
       const item = { ...coincidencias[0] };
-      item.TIPO = resolverTipo(item);
-      try {
-        const reg = await guardarEnHistorial(item, "ESCANEO");
-        mostrar(htmlItem(reg), "resultado encontrado", true);
-        listoParaLimpiar = true;
-        despuesDeGuardar();
-      } catch (error) {
-        console.error(error);
-        mostrar("El resultado se encontró, pero no pudo guardarse en Firestore.", "resultado no-encontrado");
-      }
+      itemPendiente = encodeURIComponent(JSON.stringify(item));
+      mostrar(htmlVistaPrevia(item), "resultado encontrado", true);
       return;
     }
   
@@ -362,13 +390,13 @@
     coincidencias.forEach((item) => {
       const encoded = encodeURIComponent(JSON.stringify(item));
       html += `
-              <div style="margin-bottom:10px; border-bottom:1px solid #e3e8f0; padding-bottom:8px;">
-                <strong>LPN:</strong> ${escapeHtml(item.LPN)}<br>
-                <strong>REF:</strong> ${escapeHtml(item.REFERENCIA)}<br>
-                <strong>NOTA:</strong> ${escapeHtml(item.NOTA)}<br>
-                <strong>TIPO:</strong> ${escapeHtml(resolverTipo(item))}<br>
-                <button type="button" onclick="seleccionar('${encoded}')">Guardar este</button>
-              </div>`;
+            <div style="margin-bottom:10px; border-bottom:1px solid #e3e8f0; padding-bottom:8px;">
+              <strong>LPN:</strong> ${escapeHtml(item.LPN)}<br>
+              <strong>REF:</strong> ${escapeHtml(item.REFERENCIA)}<br>
+              <strong>NOTA:</strong> ${escapeHtml(item.NOTA)}<br>
+              <strong>TIPO:</strong> ${escapeHtml(resolverTipo(item))}<br>
+              <button type="button" onclick="seleccionar('${encoded}')">Guardar este</button>
+            </div>`;
     });
     mostrar(html, "resultado encontrado", true);
   }
@@ -389,12 +417,12 @@
   });
   
   /* ============================================================
-     BLOQUE NUEVO: AGREGAR REFERENCIA MANUAL
+     BLOQUE: AGREGAR REFERENCIA MANUAL
      Para referencias que NO están en el Excel. Muestra un panel con los
      mismos campos de la tabla (LPN, Referencia, Cantidad, Nota, Tipo);
      se llenan a mano y se guardan en el mismo historial que las
      búsquedas. Funciona en baja y en reintegro, y también exige la
-     Ubicación Destino.
+     Ubicación Destino al guardar.
      Obligatorios: LPN, Referencia, Cantidad (mayor que 0) y Ubicación.
      Opcionales: Nota y Tipo. Si el Tipo queda vacío en reintegro y hay
      Nota, se intenta resolver con el Excel ASN POR NOTA.
@@ -479,6 +507,7 @@
       );
       mostrar(htmlItem(reg), "resultado encontrado", true);
       listoParaLimpiar = false;
+      itemPendiente = null;
       limpiarCamposManual();
       despuesDeGuardar();
       $("resultado").scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -516,3 +545,6 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
   window.irArriba = irArriba;
+/* ── Animación de carga (cargando.js) ── */
+Cargando.envolverGlobal("seleccionar", "Guardando registro...");
+Cargando.envolverGlobal("guardarManual", "Guardando referencia...");
